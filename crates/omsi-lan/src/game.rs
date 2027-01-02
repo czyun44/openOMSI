@@ -24,7 +24,7 @@ use crate::clock::{clock_gap, host_clock_now};
 use crate::script_texture::{script_texture_subscription_table, script_texture_table};
 use crate::variable_schema;
 pub mod another_bus;
-mod buses;
+pub mod buses;
 mod car_sync;
 mod chat_filter;
 pub use chat_filter::filter_chat;
@@ -72,6 +72,14 @@ pub struct NavPlayer {
 /// Stable random seed shared by all processes in one LAN room.
 pub fn population_seed(session: &LanSession) -> u64 {
     session.session ^ 0x4F4D_5349_4C41_4E31
+}
+
+/// What the timetable's vehicles are drawn from: it stays when the room changes hands, so that
+/// each tour keeps its bus.
+pub fn tour_seed(session: &LanSession) -> u64 {
+    session
+        .tour_seed
+        .unwrap_or_else(|| population_seed(session))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -447,8 +455,8 @@ mod friends;
 mod session;
 use session::{adopt_at_runtime, date_of, runtime_weather_changed};
 pub use session::{
-    adopt_host_world, answering_while, host_weather, player_name, share_mods, start, take_host_map,
-    turned_away, world_info,
+    adopt_host_world, answering_while, host_on, host_weather, player_name, share_mods, start,
+    take_host_map, turned_away, world_info,
 };
 
 /// Days since 1 January of year 0 (for comparing two dates).

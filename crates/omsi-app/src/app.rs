@@ -406,12 +406,14 @@ impl App {
         // is there
         // Win32's software presenter can keep drawing while native WGPU builds
         // its pipelines. Keep it off the device being compiled on until handoff.
+        // (OpenGL: a present waits for the context the compile holds, and panics after 30 s)
         let native = cfg!(windows)
             && !bootstrap.show
             && !omsi_cfg::flags::OMSI_HIDDEN_WINDOW.is_set()
-            && matches!(start.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
+            && start.early()
             && self.gfx.loading.start_native(window.clone());
-        let early = (start.early() && !native)
+        let blocked = cfg!(windows) && start.backend == wgpu::Backend::Gl;
+        let early = (start.early() && !native && !blocked)
             .then(|| {
                 let size = crate::platform::surface_size(&window);
                 SurfaceState::early(
@@ -1250,6 +1252,9 @@ pub(crate) fn streaming(cx: StreamingCx) {
         ((yaw.sin(), yaw.cos()), c.fov_deg)
     }));
     w.update_texture_budget(r, scene, &centers, false);
+    if let Some(c) = cx.view.camera.as_ref() {
+        w.leaves_near(r, scene, c.position, cx.weather.rain.snow_cover());
+    }
     if centers.is_empty() {
         return;
     }

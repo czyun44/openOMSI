@@ -145,6 +145,8 @@ pub enum Glass {
     Falling,
     /// Flat on the road.
     Lying,
+    /// No glass: a fallen leaf in the air, drawn by the shader as well.
+    Leaf,
 }
 
 /// How high over its ground a smoke puff of half width `size` fades out into it (m): a fifth
@@ -719,7 +721,7 @@ impl Renderer {
         let road_light_inputs = order.len();
         order.extend(map_lamps);
         let mut road_light_end = 0u32;
-        let mut replaced_cells: Vec<usize> = Vec::new();
+        let mut unsorted_cells: Vec<usize> = Vec::new();
         // A rejected candidate must not scan the entire full cell again.
         let mut rank = std::mem::take(&mut scene.grid_rank);
         rank.clear();
@@ -754,6 +756,10 @@ impl Renderer {
                 road_light_end = gpu_lights.len() as u32;
             }
             if !drawn_by(l, enhanced) {
+                continue;
+            }
+            let picture = l.cookie.filter(|_| enhanced).map(|c| c.picture);
+            if picture.is_some_and(|id| self.lights.cookies.waits_for(id)) {
                 continue;
             }
             // The enhanced path's own marks in `pos.w`, which the classic shader reads as a
@@ -794,6 +800,7 @@ impl Renderer {
                 });
             }
             let spot = l.direction.length_squared() > 1e-6 || classic_road_light(l);
+            let heading = beam_heading(l).filter(|_| enhanced);
             for y in (y0.max(0.0) as usize)..=(y1.min(side as f32 - 1.0) as usize) {
                 let row_y = origin[1] + (y as f32 + 0.5) * LIGHT_CELL;
                 let cy = (row_y - p.y).abs() - LIGHT_CELL * 0.5;
@@ -812,6 +819,12 @@ impl Renderer {
                     if d2 >= radius2 && !squares {
                         continue;
                     }
+                    let to_cell = glam::Vec2::new(
+                        origin[0] + (x as f32 + 0.5) * LIGHT_CELL - p.x,
+                        row_y - p.y,
+                    );
+                    let air_only = heading.is_some_and(|h| beam_misses_cell(h, to_cell));
+                    let entry = if air_only { idx | AIR_ONLY } else { idx };
                     let cell = y * side + x;
                     let n = counts[cell] as usize;
                     // (a spot - a headlight - counts as strong: it is the player's or a car's
@@ -825,11 +838,12 @@ impl Renderer {
                     } else {
                         cell_strength(l.intensity, l.color, l.radius, d2)
                     };
+                    let mut mixed = air_only;
                     if n < cap {
                         if n == 0 {
                             scene.grid_filled.push(cell as u32);
                         }
-                        grid[base + n] = idx;
+                        grid[base + n] = entry;
                         strength[base + n] = s;
                         update_priority_count(&mut rank[cell][1], 0.0, s);
                         counts[cell] += 1;
@@ -839,14 +853,11 @@ impl Renderer {
                     } else if strength[base + rank[cell][0] as usize] < s {
                         // Keep the same light ranking and first-minimum tie breaking.
                         let k = rank[cell][0] as usize;
-                        grid[base + k] = idx;
+                        grid[base + k] = entry;
                         update_priority_count(&mut rank[cell][1], strength[base + k], s);
                         strength[base + k] = s;
                         rank[cell][0] = weakest_of(&strength, base);
-                        if rank[cell][2] == 0 {
-                            rank[cell][2] = 1;
-                            replaced_cells.push(cell);
-                        }
+                        mixed = true;
                     } else if omsi_cfg::flags::OMSI_DEBUG_LIGHT_GRID.is_set() {
                         log::info!(
                             "light grid: cell ({x}, {y}) full, light at ({:.1}, {:.1}) radius {:.0} {} left out",
@@ -860,16 +871,21 @@ impl Renderer {
                             }
                         );
                     }
+                    if mixed && rank[cell][2] == 0 {
+                        rank[cell][2] = 1;
+                        unsorted_cells.push(cell);
+                    }
                 }
             }
         }
-        replaced_cells.sort_unstable();
-        for cell in replaced_cells {
+        unsorted_cells.sort_unstable();
+        for cell in unsorted_cells {
             let base = cell * LIGHT_CELL_CAP;
             let n = counts[cell] as usize;
             // Re-partition surviving entries so classic_road_lights (< road_light_end) stay
             // ahead of map lamps even after an in-place eviction.
-            grid[base..base + n].sort_by_key(|&g| g >= road_light_end);
+            // The lamps that light only the air go last: the surfaces' shading stops there.
+            grid[base..base + n].sort_by_key(|&g| (g >= AIR_ONLY, g >= road_light_end));
         }
         let tiles = if lamp_shadows && enhanced {
             wants.tiles(
@@ -1139,9 +1155,22 @@ impl Renderer {
         self.lights.pictures_taken = taken;
     }
 
+    /// The pictures a worker reads for this renderer now.
+    pub fn pictures_coming(&self) -> Option<&LightPicturesComing> {
+        self.lights.pictures_coming.as_ref()
+    }
+
+    pub fn set_pictures_coming(&mut self, coming: Option<LightPicturesComing>) {
+        self.lights.pictures_coming = coming;
+    }
+
     /// A light cookie's picture (`PointLight::cookie`), under the number its lamps name.
-    pub fn set_cookie_picture(&self, id: u16, img: &omsi_texture::Image) {
-        self.lights.cookies.set_picture(id, img);
+    /// None for a file that cannot be read: its lamps shine as plain cones.
+    pub fn set_cookie_picture(&self, id: u16, img: Option<&omsi_texture::Image>) {
+        match img {
+            Some(img) => self.lights.cookies.set_picture(id, img),
+            None => self.lights.cookies.set_unreadable(id),
+        }
     }
 
     /// The picture of a smoke particle: the game's `Texture/rauch.tga` (OMSI's default
@@ -1316,6 +1345,7 @@ pub(crate) struct LightRes {
     /// How far this renderer has come through the numbered corona and cookie pictures its
     /// caller keeps (see [`Renderer::pictures_taken`]).
     pub(crate) pictures_taken: (usize, usize),
+    pub(crate) pictures_coming: Option<LightPicturesComing>,
     /// The light cookies' pictures and the frame's layers of them.
     pub(crate) cookies: cookies::CookieAtlas,
     pub(crate) corona_layout: wgpu::BindGroupLayout,

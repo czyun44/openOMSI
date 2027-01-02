@@ -13,6 +13,7 @@ pub mod achievements;
 pub mod ai_list_profiles;
 pub mod ai_lists;
 pub mod campaign;
+pub mod characters;
 pub mod company;
 pub mod crash;
 pub mod depot;
@@ -23,6 +24,8 @@ mod graphics_profile_transfer;
 mod graphics_profile_transfer_tests;
 pub use game_setting_options::game_setting_options;
 pub mod auto_setup;
+mod bus_choices;
+mod graphics_levels;
 mod graphics_profiles;
 mod hof_sync;
 pub mod i18n;
@@ -35,14 +38,18 @@ pub mod map_uses;
 pub mod min_fps;
 pub mod mods;
 pub mod optimise;
+mod paints;
 pub mod plugin_catalog;
 pub mod plugin_settings;
 pub mod plugins;
 mod settings;
 pub mod storage;
+pub use bus_choices::BusChoice;
+pub use graphics_levels::{GraphicsLevel, graphics_levels};
 pub use graphics_profile_transfer::{export_graphics_profile, import_graphics_profile};
 pub use graphics_profiles::*;
-use logbook::xp_of;
+use logbook::{level_of, sessions, xp_of};
+use paints::{paint_schemes, vehicle_variables};
 pub use settings::*;
 mod situations;
 mod trip_paths;
@@ -432,6 +439,7 @@ fn register_roots(content: &Path) {
     static DONE: std::sync::Once = std::sync::Once::new();
     let content = content.to_path_buf();
     DONE.call_once(|| {
+        omsi_cfg::mount_mod_dirs(&content);
         omsi_cfg::add_content_root(content.clone());
         mount_archives(&content);
     });
@@ -544,11 +552,16 @@ fn resolve_content(rel: &str) -> Result<PathBuf> {
     Ok(omsi_cfg::resolve_path(&root, rel))
 }
 
+pub fn is_installed(rel: &str) -> bool {
+    resolve_content(rel).is_ok_and(|p| omsi_cfg::vfs::is_file(&p))
+}
+
 /// The folders the lists are made of: the content folder first, then the archives used in
 /// place (mounted as folders), then the OMSI folder.
 fn bases() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(c) = content_dir() {
+        v.extend(omsi_cfg::mount_mod_dirs(&c));
         mount_archives(&c);
         v.push(c.clone());
         v.extend(archive_roots(&c));
@@ -623,7 +636,7 @@ fn merged_folders(rel: &str) -> Vec<(String, Vec<PathBuf>)> {
 /// Is `p` in the content folder (a mod) rather than the OMSI folder?
 /// (An archive used in place lies in the content folder's `Archives` too.)
 fn in_content(p: &Path) -> bool {
-    content_dir().map(|c| p.starts_with(c)).unwrap_or(false)
+    content_dir().map(|c| p.starts_with(c)).unwrap_or(false) || omsi_cfg::is_in_mod_root(p)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -721,6 +734,7 @@ fn inbox_entries(content: &Path) -> Vec<PathBuf> {
                 || name.eq_ignore_ascii_case(mods::DISABLED)
                 || name.eq_ignore_ascii_case(mods::replaced::REPLACED)
                 || name.eq_ignore_ascii_case("README.txt"))
+                && !omsi_cfg::is_structured_mod_dir(p)
                 && (p.is_dir()
                     || p.extension()
                         .map(|x| {
@@ -1280,6 +1294,8 @@ pub struct VehicleInfo {
     /// arrival announcements press; without it they say nothing on this bus (#3281).
     #[serde(default = "yes")]
     pub auto_announce: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<BusChoice>,
 }
 
 fn yes() -> bool {
@@ -1334,69 +1350,6 @@ pub fn is_onboard_computer(name: &str) -> bool {
     ];
     let lower = name.to_ascii_lowercase();
     WORDS.iter().any(|w| lower.contains(w))
-}
-
-/// The variables of a bus's paints (paint name -> its `[setvar]` lines) as the launcher offers
-/// them: one entry per variable, its values ascending, the onboard computers first.
-fn vehicle_variables(paints: &[(String, Vec<(String, f32)>)]) -> Vec<VehicleVariable> {
-    // (lower-case name, the name as written, its values with the paints that give them)
-    let mut by: Vec<(String, String, Vec<(f32, Vec<String>)>)> = Vec::new();
-    for (paint, vars) in paints {
-        for (name, value) in vars {
-            let at = match by
-                .iter()
-                .position(|(key, _, _)| key.eq_ignore_ascii_case(name))
-            {
-                Some(at) => at,
-                None => {
-                    by.push((
-                        name.to_ascii_lowercase(),
-                        name.trim().to_string(),
-                        Vec::new(),
-                    ));
-                    by.len() - 1
-                }
-            };
-            let values = &mut by[at].2;
-            match values.iter_mut().find(|(v, _)| *v == *value) {
-                Some((_, paints_here)) => {
-                    if !paints_here.iter().any(|p| p.eq_ignore_ascii_case(paint)) {
-                        paints_here.push(paint.clone());
-                    }
-                }
-                None => values.push((*value, vec![paint.clone()])),
-            }
-        }
-    }
-    let mut out: Vec<VehicleVariable> = by
-        .into_iter()
-        .map(|(_, name, mut values)| {
-            values.sort_by(|a, b| a.0.total_cmp(&b.0));
-            VehicleVariable {
-                onboard_computer: is_onboard_computer(&name),
-                name,
-                values: values
-                    .into_iter()
-                    .map(|(v, mut paints)| {
-                        paints.sort();
-                        VehicleVariableValue {
-                            value: v.to_string(),
-                            paints,
-                        }
-                    })
-                    .collect(),
-            }
-        })
-        .collect();
-    // the onboard computers first, then by name, so that the one the player wants is at hand
-    out.sort_by(|a, b| {
-        b.onboard_computer.cmp(&a.onboard_computer).then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
-    });
-    out
 }
 
 /// Why `vehicle` may not run on `map`, or `None` when it may (a map that names no transport
@@ -1457,116 +1410,6 @@ fn missing_packs_of(model: &Path) -> Vec<String> {
         }
     }
     out
-}
-
-/// `[item]` names of every `.cti` in the model's `[CTC]` folders (in every content root):
-/// the paint schemes, the folders they were read from, and the `[setvar]`s each sets.
-struct PaintScan {
-    names: Vec<String>,
-    dirs: Vec<PathBuf>,
-    /// paint name -> its `[setvar]` lines, in the order the files write them.
-    vars: Vec<(String, Vec<(String, f32)>)>,
-}
-
-fn paint_schemes(vehicle: &omsi_vehicle::Vehicle) -> PaintScan {
-    let mut names: Vec<String> = Vec::new();
-    let mut dirs_read: Vec<PathBuf> = Vec::new();
-    let mut vars: Vec<(String, Vec<(String, f32)>)> = Vec::new();
-    let Some(model_rel) = vehicle.model.as_ref() else {
-        return PaintScan {
-            names,
-            dirs: dirs_read,
-            vars,
-        };
-    };
-    let model_path = omsi_cfg::resolve_path(vehicle.dir(), model_rel);
-    let Ok(model) = omsi_model::Model::load(&model_path) else {
-        return PaintScan {
-            names,
-            dirs: dirs_read,
-            vars,
-        };
-    };
-    for c in &model.ctc {
-        let dir = omsi_cfg::resolve_path(vehicle.dir(), &c.path);
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut copies = omsi_cfg::mirrored_dirs(&dir);
-        if !copies.contains(&dir) {
-            copies.push(dir.clone());
-        }
-        for d in copies {
-            dirs_read.push(d.clone());
-            let Some(list) = omsi_cfg::vfs::list_dir(&d) else {
-                continue;
-            };
-            let mut here: Vec<PathBuf> = list
-                .into_iter()
-                .map(|(n, _)| d.join(n))
-                .filter(|p| {
-                    p.extension()
-                        .map(|e| e.eq_ignore_ascii_case("cti"))
-                        .unwrap_or(false)
-                })
-                .collect();
-            here.sort();
-            for f in here {
-                if seen.insert(
-                    f.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_ascii_lowercase(),
-                ) {
-                    files.push(f);
-                }
-            }
-        }
-        for f in files {
-            let Ok(cfg) = omsi_cfg::CfgFile::read(&f) else {
-                continue;
-            };
-            let mut r = cfg.reader();
-            // (a `[setvar]` belongs to the `[item]` before it, as Omsi.exe files it)
-            let mut item: Option<String> = None;
-            while let Some(k) = r.next_keyword() {
-                match k.as_str() {
-                    "item" => {
-                        let name = r.str().trim().to_string();
-                        item = Some(name.clone()).filter(|n| !n.is_empty());
-                        if let Some(name) = &item {
-                            if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                                names.push(name.clone());
-                            }
-                            if !vars.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                                vars.push((name.clone(), Vec::new()));
-                            }
-                        }
-                    }
-                    "setvar" => {
-                        let var = r.str().trim().to_string();
-                        let value = r.f32();
-                        if let Some(item) = &item {
-                            if !var.is_empty() {
-                                if let Some((_, list)) =
-                                    vars.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(item))
-                                {
-                                    list.push((var, value));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    dirs_read.sort();
-    dirs_read.dedup();
-    PaintScan {
-        names,
-        dirs: dirs_read,
-        vars,
-    }
 }
 
 /// The `[name]`s of the depot files in the top-level `HOFs/` folder of every content root
@@ -1691,7 +1534,7 @@ pub fn list_vehicles_progress(
         .iter()
         .map(|(_, dirs)| {
             format!(
-                "bus5|{lang}|{}",
+                "bus6|{lang}|{}",
                 dirs.iter()
                     .map(|d| d.to_string_lossy())
                     .collect::<Vec<_>>()
@@ -1767,13 +1610,13 @@ pub fn list_vehicles_progress(
         // what was read is kept every few seconds: a first reading left half-way (the
         // launcher closed) starts from there the next time
         if saved.elapsed().as_secs() >= 10 {
-            index::save("bus5|", None);
+            index::save("bus6|", None);
             saved = std::time::Instant::now();
         }
         progress(&batch, done, total);
         out.extend(batch);
     }
-    index::save("bus5|", Some(&keys));
+    index::save("bus6|", Some(&keys));
     if out.is_empty() {
         log_empty("Vehicles", ".bus file");
     }
@@ -1949,8 +1792,10 @@ fn read_vehicle_folder(
                     .entry(s.clone())
                     .or_insert_with(|| announce_keys::has_ibis_vor(s))
             }),
+            choice: None,
         });
     }
+    bus_choices::apply(&mut out, folder, &rel_of, lang);
     deps.sort();
     deps.dedup();
     // the folders themselves are stamped by the caller
@@ -2771,6 +2616,8 @@ pub struct Session {
     pub cash: f64,
     pub crashes: i32,
     pub hurt: i32,
+    #[serde(default)]
+    pub speed_cameras: i32,
     pub jolts: i32,
     pub driving: f64,
     pub comfort: f64,
@@ -2795,6 +2642,7 @@ pub struct Profile {
     pub cash: f64,
     pub crashes: i32,
     pub hurt: i32,
+    pub speed_cameras: i32,
     pub rating_driving: f64,
     pub rating_comfort: f64,
     pub rating_tickets: f64,
@@ -2803,29 +2651,6 @@ pub struct Profile {
     pub records: Vec<logbook::Trip>,
     pub trips: Vec<logbook::Trip>,
     pub exists: bool,
-}
-
-fn sessions() -> Vec<Session> {
-    let dir = data_dir().join("sessions");
-    let mut out: Vec<Session> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                // (not a copy left beside its file by a game that was killed while writing)
-                .filter(|p| p.extension().is_some_and(|e| e == "json"))
-                .filter_map(|p| std::fs::read_to_string(p).ok())
-                .filter_map(|t| serde_json::from_str::<Session>(&t).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort_by(|a, b| b.time.cmp(&a.time));
-    out
-}
-
-fn level_of(xp: i64) -> (i64, i64) {
-    let level = ((xp as f64 / 250.0).sqrt().floor() as i64) + 1;
-    let next = (level * level) as i64 * 250;
-    (level, next)
 }
 
 /// Where a driver's personnel file is written: the content folder's `Drivers` (the
@@ -2949,6 +2774,7 @@ pub fn get_profile(name: &str) -> Result<Profile> {
         cash,
         crashes,
         hurt,
+        speed_cameras: logbook::camera_fines(driver.as_ref(), &mine),
         rating_driving: rating[0],
         rating_comfort: rating[1],
         rating_tickets: rating[2],

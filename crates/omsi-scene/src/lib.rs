@@ -31,6 +31,8 @@ use std::sync::Arc;
 
 pub mod arc_fx;
 pub mod barriers;
+pub mod beacons;
+pub mod breath;
 pub mod camera_arm;
 mod crossing;
 pub mod driver;
@@ -62,6 +64,7 @@ pub mod window_wipers;
 mod batching;
 pub mod complexity;
 mod cut_terrain;
+mod fallen_leaves;
 mod far_textures;
 mod lightmaps;
 pub mod mirror_glass;

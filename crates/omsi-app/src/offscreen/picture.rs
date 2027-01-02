@@ -95,7 +95,7 @@ impl Offscreen<'_> {
         *weather = sky
             .model
             .as_mut()
-            .map(|m| m.refresh(clock))
+            .map(|m| m.refresh(clock, f32::INFINITY))
             .unwrap_or(std::mem::take(weather));
         // (the roads as wet as the run left them: a run starts with them in the state this
         // weather would leave them; OMSI_WETNESS in their place)
@@ -144,7 +144,7 @@ impl Offscreen<'_> {
                 "condensation after {minutes} min, {people} aboard: {cabin:?} -> {:?}",
                 cabin.appearance()
             );
-            lighting.condensation = cabin.appearance();
+            lighting.condensation = cabin.appearance_with(settings.window_mist);
         }
         // OMSI_GLASS_WIND=<m/s>: the rain on the glass as the bus would meet it at that speed
         if let (Some(v), Some(p)) = (
@@ -169,6 +169,7 @@ impl Offscreen<'_> {
             ref renderer,
             ref mut scene,
             ref camera,
+            ref settings,
             ..
         } = *self;
         {
@@ -181,6 +182,7 @@ impl Offscreen<'_> {
             };
             let dt = 1.0 / 30.0;
             let mut n = 0;
+            world.set_fireworks(settings.fireworks());
             for _ in 0..(args.drive.unwrap_or(1.0) / dt).max(3.0) as usize {
                 // the time of day and the departure displays' boards (the first pass says which
                 // stops have displays)
@@ -217,7 +219,7 @@ impl Offscreen<'_> {
     fn final_lights(&mut self, daylight: &omsi_sim::Daylight, lighting: &omsi_render::Lighting) {
         let Self {
             ref player_ref,
-            ref traffic,
+            ref mut traffic,
             ref remotes_off,
             ref weather,
             ref mut renderer,
@@ -225,6 +227,7 @@ impl Offscreen<'_> {
             ref camera,
             ref mut scene,
             ref spray,
+            ref sim_view,
             ref settings,
             ..
         } = *self;
@@ -242,6 +245,7 @@ impl Offscreen<'_> {
                 &settings.vehicle_smoke,
                 player_ref.is_some(),
             );
+            crate::traffic::signals::blue_lights(traffic.as_mut(), scene, camera);
             if omsi_cfg::flags::OMSI_FLASHLIGHT.is_set() {
                 lights::flashlight_ahead(scene, &camera);
             }
@@ -264,6 +268,10 @@ impl Offscreen<'_> {
             // the tyres' spray as the drive left it (OMSI_DRIVE_V0=S moves the bus without a
             // full engine-start sequence)
             spray.sprites(camera.position, &mut scene.smoke);
+            sim_view
+                .people
+                .breath
+                .sprites(camera.position, &mut scene.smoke);
             log::info!(
                 "spray: {} puffs; at the end {} tyres threw water, {} of them in a puddle",
                 spray.len(),
@@ -682,6 +690,7 @@ impl Offscreen<'_> {
             }
         }
         world.finish_texture_upgrades(renderer, scene);
+        world.all_leaves_near(renderer, scene, camera.position);
         // OMSI_WARM_FRAMES=n: n frames drawn before the picture, for what reads the frame
         // before it (the rain on the glass looks through the last picture)
         // OMSI_CAM_SWEEP=yaw[,jump]: the warm frames come from a camera that turns `yaw`
